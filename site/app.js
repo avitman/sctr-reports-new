@@ -238,10 +238,20 @@ function setCachedData(data) {
 }
 
 // ── Scoring ────────────────────────────────────────────────
+// Consistency is measured over the most recent N scanner days, not all history,
+// so it doesn't shrink toward 0% as the dataset grows.
+const CONSISTENCY_WINDOW = 60;
+
+function consistencyWindow(data) {
+  const sorted = [...new Set(data.map(r => r.DATE))].sort();
+  const windowDays = sorted.slice(-CONSISTENCY_WINDOW);
+  return { start: windowDays[0], size: windowDays.length };
+}
+
 function computeScores(data) {
   const days    = new Set(data.map(r => r.DATE));
-  const nDays   = days.size;
   const latest  = [...days].sort().at(-1);
+  const win     = consistencyWindow(data);
 
   // Group by symbol
   const bySymbol = {};
@@ -276,7 +286,8 @@ function computeScores(data) {
     rows.push({
       SYMBOL: sym,
       TOTAL_APPEARANCES: arr.length,
-      CONSISTENCY_PCT: arr.length / nDays * 100,
+      WINDOW_APPEARANCES: arr.filter(r => r.DATE >= win.start).length,
+      CONSISTENCY_PCT: arr.filter(r => r.DATE >= win.start).length / win.size * 100,
       IN_LATEST: last.DATE === latest,
       AVG_SCTR: avgArr(sctrArr),
       LATEST_SCTR: latestSctr,
@@ -1001,7 +1012,7 @@ function renderDeepDive() {
   kpisEl.innerHTML = `
     <div class="kpi-mini"><div class="kpi-mini-label">SCTR (Latest)</div><div class="kpi-mini-value">${fmtNum(last.SCTR,1)}</div></div>
     <div class="kpi-mini"><div class="kpi-mini-label">Days on List</div><div class="kpi-mini-value">${rows.length}</div></div>
-    <div class="kpi-mini"><div class="kpi-mini-label">Consistency</div><div class="kpi-mini-value">${Math.round(rows.length/totalDays*100)}%</div></div>
+    <div class="kpi-mini"><div class="kpi-mini-label">Consistency</div><div class="kpi-mini-value">${(() => { const w = consistencyWindow(allData); return Math.round(rows.filter(r => r.DATE >= w.start).length / w.size * 100); })()}%</div></div>
     ${last.RSI != null ? `<div class="kpi-mini"><div class="kpi-mini-label">RSI</div><div class="kpi-mini-value" style="color:${rsiColor(last.RSI)}">${fmtNum(last.RSI,1)}</div></div>` : ''}
     ${last.EARN_DAYS != null ? `<div class="kpi-mini"><div class="kpi-mini-label">Earnings In</div><div class="kpi-mini-value" style="color:${earnColor(last.EARN_DAYS)}">${Math.round(last.EARN_DAYS)}d</div></div>` : ''}
   `;
@@ -1174,7 +1185,7 @@ function loadSpec() {
     <table>
       <thead><tr><th>Component</th><th>Weight</th><th>Formula</th></tr></thead>
       <tbody>
-        <tr><td>Consistency</td><td>25%</td><td>% of scanner days the stock appeared</td></tr>
+        <tr><td>Consistency</td><td>25%</td><td>% of the last ${CONSISTENCY_WINDOW} scanner days the stock appeared</td></tr>
         <tr><td>SCTR Level</td><td>20%</td><td>Latest SCTR score (normalised)</td></tr>
         <tr><td>SCTR Momentum</td><td>20%</td><td>Recent 21d avg − older avg</td></tr>
         <tr><td>Volume Trend</td><td>15%</td><td>Recent vol avg vs prior avg</td></tr>
@@ -1256,7 +1267,7 @@ function stockCard(r) {
         ${r.EARN_DAYS  != null ? earnBadge(r.EARN_DAYS)  : ''}
         ${r.VOLUME_TREND != null ? `<span class="badge ${r.VOLUME_TREND>=0?'badge-green':'badge-red'}">Vol ${r.VOLUME_TREND>=0?'+':''}${fmtNum(r.VOLUME_TREND,0)}%</span>` : ''}
         ${r.IN_LATEST ? '<span class="badge badge-cyan">✓ In Today\'s List</span>' : ''}
-        <span class="badge badge-gray">${r.TOTAL_APPEARANCES} / ${totalDays} days</span>
+        <span class="badge badge-gray">${r.WINDOW_APPEARANCES} / ${Math.min(totalDays, CONSISTENCY_WINDOW)} recent days</span>
       </div>
     </div>`;
 }
