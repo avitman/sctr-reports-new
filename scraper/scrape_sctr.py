@@ -599,7 +599,10 @@ def scrape_sctr_table(exclude_earnings_days=7):
     # Writes need the service_role key (bypasses RLS). Never expose it to the site.
     supabase_url = os.environ.get("SUPABASE_URL", "")
     supabase_key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
-    if supabase_url and supabase_key:
+    if df_stocks.empty:
+        # Supabase rejects an empty upsert ("failed to parse columns parameter ()").
+        print(f"ℹ️ No stocks passed all filters for {today_str} — skipping Supabase upload")
+    elif supabase_url and supabase_key:
         from supabase import create_client
         db = create_client(supabase_url, supabase_key)
         records = df_stocks.copy()
