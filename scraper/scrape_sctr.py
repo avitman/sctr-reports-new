@@ -1,4 +1,3 @@
-from playwright.sync_api import sync_playwright
 import yfinance as yf
 import os
 import json
@@ -416,189 +415,224 @@ def run_pullback_telegram(token, chat_id, supabase_url, supabase_key, anthropic_
         traceback.print_exc()
 
 
+SCTR_REPORT_URL = "https://stockcharts.com/data/sp500-SCTR.json"
+
+
+def _fetch_sctr_report(retries=3):
+    """Download the SCTR report JSON that backs stockcharts.com/freecharts/sctr.html."""
+    import time
+    import urllib.request
+
+    last_err = None
+    for attempt in range(1, retries + 1):
+        try:
+            req = urllib.request.Request(
+                f"{SCTR_REPORT_URL}?r={int(time.time() * 1000)}",
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                                  "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                    "Accept": "application/json",
+                    "Referer": "https://stockcharts.com/freecharts/sctr.html",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                sctrs = json.loads(resp.read().decode("utf-8")).get("sctrs") or []
+            if not sctrs:
+                raise ValueError("SCTR report contained no rows")
+            print(f"✅ Fetched {len(sctrs)} rows from SCTR report")
+            return sctrs
+        except Exception as e:
+            last_err = e
+            print(f"⚠️ SCTR fetch attempt {attempt}/{retries} failed: {e}")
+            if attempt < retries:
+                time.sleep(5 * attempt)
+    raise RuntimeError(f"Could not fetch SCTR report: {last_err}")
+
+
+def _fmt_market_cap(v):
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return ""
+    for div, suffix in ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if abs(v) >= div:
+            return f"{v / div:.2f}{suffix}"
+    return f"{v:.0f}"
+
+
+def _sctr_row(r):
+    """Map a JSON record to the string row shape the old HTML table produced."""
+    sctr = r.get("sctr")
+    last_sctr = r.get("lastSctr")
+    chg = ""
+    if sctr is not None and last_sctr not in (None, ""):
+        chg = f"{float(sctr) - float(last_sctr):.1f}"
+    volume = r.get("volume")
+    last = r.get("last")
+    return [
+        str(r.get("symbol", "")).strip(),
+        str(r.get("name", "") or "").strip(),
+        str(r.get("sector", "") or "").strip(),
+        str(r.get("industry", "") or "").strip(),
+        f"{float(sctr):.1f}" if sctr is not None else "",
+        chg,
+        f"{float(last):.2f}" if last is not None else "",
+        f"{int(volume):,}" if volume is not None else "",
+        _fmt_market_cap(r.get("marketcap")),
+    ]
+
+
 def scrape_sctr_table(exclude_earnings_days=7):
     cache = load_cache()
 
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch(
-            headless=True,
-            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"]
-        )
-        context = browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-        )
-        page = context.new_page()
+    # StockCharts now renders the SCTR table client-side from this JSON feed,
+    # so fetch it directly instead of driving a headless browser.
+    data = _fetch_sctr_report()
+    headers = ["SYMBOL", "NAME", "SECTOR", "INDUSTRY", "SCTR", "CHG", "LAST", "VOLUME", "MARKET CAP"]
+    rows = [_sctr_row(r) for r in data if r.get("symbol")]
+
+    sym_index = headers.index("SYMBOL")
+    name_index = headers.index("NAME")
+    sector_index = headers.index("SECTOR")
+    industry_index = headers.index("INDUSTRY")
+    sctr_index = headers.index("SCTR")
+    vol_index = headers.index("VOLUME")
+    mcap_index = headers.index("MARKET CAP")
+    chg_index = headers.index("CHG")
+
+    filtered_rows = []
+    for row in rows:
+        try:
+            sctr_value = float(row[sctr_index]) if row[sctr_index] else 0
+            vol_value = int(row[vol_index].replace(",", "")) if row[vol_index] else 0
+            if sctr_value >= 90 and vol_value > 1_000_000:
+                filtered_rows.append(row)
+        except ValueError:
+            continue
+
+    def parse_volume(v):
+        try:
+            return int(v.replace(",", ""))
+        except:
+            return 0
+
+    filtered_rows.sort(key=lambda r: parse_volume(r[vol_index]), reverse=True)
+    symbols = [row[sym_index] for row in filtered_rows]
+
+    print(f"⬇️ Downloading bulk price data for {len(symbols)} symbols...")
+    hist = yf.download(symbols, period="1y", interval="1d",
+                       group_by="ticker", auto_adjust=False, progress=False)
+
+    headers_out = [
+        "RANK","SYMBOL","SCTR","SCTR CHG",
+        "NAME","SECTOR","INDUSTRY",
+        "MARKET CAP","VOLUME","VLAST1D","VLAST2D","RSI","ATR","VWAP","AVWAP",
+        "LAST","CHG","CHG%",
+        "LAST1D","LAST2D",
+        "MA10","MA20","MA50","MA150",
+        "EARN_DATE","EARN_DAYS"
+    ]
+
+    ranked_rows = []
+    rank = 1
+    for row in filtered_rows:
+        symbol = row[sym_index]
 
         try:
-            page.goto("https://stockcharts.com/freecharts/sctr.html",
-                      wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_selector("table tbody tr", timeout=60000)
-            print("✅ Page loaded, extracting table...")
+            if len(symbols) > 1:
+                ohlc = hist[symbol].dropna()
+            else:
+                ohlc = hist.dropna()
         except Exception:
-            print("⚠️ First attempt failed, retrying...")
-            page.reload(wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_selector("table tbody tr", timeout=60000)
+            ohlc = pd.DataFrame()
 
-        data = page.evaluate("""
-            () => {
-                const table = document.querySelector("table");
-                const rows = Array.from(table.querySelectorAll("tr"));
-                return rows.map(r => {
-                    const cells = Array.from(r.querySelectorAll("th, td"));
-                    return cells.map(c => c.innerText.trim());
-                });
-            }
-        """)
+        last, last1d, last2d, ma10, ma20, ma50, ma150, is_52wh, rsi, atr, vwap, avwap, vlast1d, vlast2d = compute_metrics(ohlc)
+        earn_date, earn_days = get_earnings(symbol)
 
-        page.close()
-        context.close()
-        browser.close()
+        chg = "N/A"
+        chg_pct = "N/A"
+        if last != "N/A" and last1d != "N/A" and last1d != 0:
+            chg = round(last - last1d, 2)
+            chg_pct = round((last - last1d) / last1d * 100, 2)
 
-        headers = data[0][1:]
-        rows = [row[1:] for row in data[1:]]
+        is_valid = (
+            last != "N/A"
+            and last1d != "N/A"
+            and last2d != "N/A"
+            and ma10 != "N/A"
+            and ma20 != "N/A"
+            and ma50 != "N/A"
+            and ma150 != "N/A"
+            and ma10 >= ma20
+            and last >= ma10
+            and last >= ma20
+            and last >= ma50
+            and last >= ma150
+            and last >= last1d
+            and last >= last2d
+            and is_52wh
+        )
 
-        sym_index = headers.index("SYMBOL")
-        name_index = headers.index("NAME")
-        sector_index = headers.index("SECTOR")
-        industry_index = headers.index("INDUSTRY")
-        sctr_index = headers.index("SCTR")
-        vol_index = headers.index("VOLUME")
-        mcap_index = headers.index("MARKET CAP")
-        chg_index = headers.index("CHG")
+        if is_valid:
+            if earn_days == "N/A" or int(earn_days) > exclude_earnings_days:
+                ranked_rows.append([
+                    rank,
+                    symbol,
+                    row[sctr_index], row[chg_index],
+                    row[name_index], row[sector_index], row[industry_index],
+                    row[mcap_index], row[vol_index], vlast1d, vlast2d, rsi, atr, vwap, avwap,
+                    last, chg, chg_pct,
+                    last1d, last2d,
+                    ma10, ma20, ma50, ma150,
+                    earn_date, earn_days
+                ])
+                rank += 1
 
-        filtered_rows = []
-        for row in rows:
-            try:
-                sctr_value = float(row[sctr_index]) if row[sctr_index] else 0
-                vol_value = int(row[vol_index].replace(",", "")) if row[vol_index] else 0
-                if sctr_value >= 90 and vol_value > 1_000_000:
-                    filtered_rows.append(row)
-            except ValueError:
-                continue
+    df_stocks = pd.DataFrame(ranked_rows, columns=headers_out)
 
-        def parse_volume(v):
-            try:
-                return int(v.replace(",", ""))
-            except:
-                return 0
+    today = datetime.today()
+    today_str = today.strftime("%Y-%m-%d")
 
-        filtered_rows.sort(key=lambda r: parse_volume(r[vol_index]), reverse=True)
-        symbols = [row[sym_index] for row in filtered_rows]
+    save_cache(cache)
 
-        print(f"⬇️ Downloading bulk price data for {len(symbols)} symbols...")
-        hist = yf.download(symbols, period="1y", interval="1d",
-                           group_by="ticker", auto_adjust=False, progress=False)
+    # Upload to Supabase
+    # Writes need the service_role key (bypasses RLS). Never expose it to the site.
+    supabase_url = os.environ.get("SUPABASE_URL", "")
+    supabase_key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
+    if supabase_url and supabase_key:
+        from supabase import create_client
+        db = create_client(supabase_url, supabase_key)
+        records = df_stocks.copy()
+        records.columns = (
+            records.columns
+                   .str.strip()
+                   .str.lower()
+                   .str.replace(" ", "_", regex=False)
+                   .str.replace("%", "_pct", regex=False)
+        )
+        records["run_date"] = today_str
+        records = records.where(pd.notnull(records), None)
+        db.table("sctr_daily").upsert(records.to_dict(orient="records")).execute()
+        print(f"✅ Uploaded {len(records)} rows to Supabase for {today_str}")
+    else:
+        print("⚠️ SUPABASE_URL/SUPABASE_SERVICE_ROLE_KEY not set — skipping Supabase upload")
 
-        headers_out = [
-            "RANK","SYMBOL","SCTR","SCTR CHG",
-            "NAME","SECTOR","INDUSTRY",
-            "MARKET CAP","VOLUME","VLAST1D","VLAST2D","RSI","ATR","VWAP","AVWAP",
-            "LAST","CHG","CHG%",
-            "LAST1D","LAST2D",
-            "MA10","MA20","MA50","MA150",
-            "EARN_DATE","EARN_DAYS"
-        ]
+    # Send Telegram notification
+    token = os.environ.get("TELEGRAM_TOKEN", "")
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
+    if token and chat_id:
+        count = len(df_stocks)
+        top5 = " ".join(df_stocks["SYMBOL"].head(5).tolist())
+        _send_telegram(token, chat_id,
+            f"✅ <b>SCTR Scraper Done</b>\n"
+            f"📅 {today_str}\n"
+            f"📊 <b>{count} stocks</b> passed all filters\n"
+            f"🏆 Top 5: <code>{top5}</code>"
+        )
 
-        ranked_rows = []
-        rank = 1
-        for row in filtered_rows:
-            symbol = row[sym_index]
-
-            try:
-                if len(symbols) > 1:
-                    ohlc = hist[symbol].dropna()
-                else:
-                    ohlc = hist.dropna()
-            except Exception:
-                ohlc = pd.DataFrame()
-
-            last, last1d, last2d, ma10, ma20, ma50, ma150, is_52wh, rsi, atr, vwap, avwap, vlast1d, vlast2d = compute_metrics(ohlc)
-            earn_date, earn_days = get_earnings(symbol)
-
-            chg = "N/A"
-            chg_pct = "N/A"
-            if last != "N/A" and last1d != "N/A" and last1d != 0:
-                chg = round(last - last1d, 2)
-                chg_pct = round((last - last1d) / last1d * 100, 2)
-
-            is_valid = (
-                last != "N/A"
-                and last1d != "N/A"
-                and last2d != "N/A"
-                and ma10 != "N/A"
-                and ma20 != "N/A"
-                and ma50 != "N/A"
-                and ma150 != "N/A"
-                and ma10 >= ma20
-                and last >= ma10
-                and last >= ma20
-                and last >= ma50
-                and last >= ma150
-                and last >= last1d
-                and last >= last2d
-                and is_52wh
-            )
-
-            if is_valid:
-                if earn_days == "N/A" or int(earn_days) > exclude_earnings_days:
-                    ranked_rows.append([
-                        rank,
-                        symbol,
-                        row[sctr_index], row[chg_index],
-                        row[name_index], row[sector_index], row[industry_index],
-                        row[mcap_index], row[vol_index], vlast1d, vlast2d, rsi, atr, vwap, avwap,
-                        last, chg, chg_pct,
-                        last1d, last2d,
-                        ma10, ma20, ma50, ma150,
-                        earn_date, earn_days
-                    ])
-                    rank += 1
-
-        df_stocks = pd.DataFrame(ranked_rows, columns=headers_out)
-
-        today = datetime.today()
-        today_str = today.strftime("%Y-%m-%d")
-
-        save_cache(cache)
-
-        # Upload to Supabase
-        # Writes need the service_role key (bypasses RLS). Never expose it to the site.
-        supabase_url = os.environ.get("SUPABASE_URL", "")
-        supabase_key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
-        if supabase_url and supabase_key:
-            from supabase import create_client
-            db = create_client(supabase_url, supabase_key)
-            records = df_stocks.copy()
-            records.columns = (
-                records.columns
-                       .str.strip()
-                       .str.lower()
-                       .str.replace(" ", "_", regex=False)
-                       .str.replace("%", "_pct", regex=False)
-            )
-            records["run_date"] = today_str
-            records = records.where(pd.notnull(records), None)
-            db.table("sctr_daily").upsert(records.to_dict(orient="records")).execute()
-            print(f"✅ Uploaded {len(records)} rows to Supabase for {today_str}")
-        else:
-            print("⚠️ SUPABASE_URL/SUPABASE_SERVICE_ROLE_KEY not set — skipping Supabase upload")
-
-        # Send Telegram notification
-        token = os.environ.get("TELEGRAM_TOKEN", "")
-        chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
-        if token and chat_id:
-            count = len(df_stocks)
-            top5 = " ".join(df_stocks["SYMBOL"].head(5).tolist())
-            _send_telegram(token, chat_id,
-                f"✅ <b>SCTR Scraper Done</b>\n"
-                f"📅 {today_str}\n"
-                f"📊 <b>{count} stocks</b> passed all filters\n"
-                f"🏆 Top 5: <code>{top5}</code>"
-            )
-
-            anthropic_key = os.environ.get("ANTHROPIC_API_KEY", "")
-            if anthropic_key and supabase_url and supabase_key:
-                run_pullback_telegram(token, chat_id, supabase_url, supabase_key, anthropic_key)
+        anthropic_key = os.environ.get("ANTHROPIC_API_KEY", "")
+        if anthropic_key and supabase_url and supabase_key:
+            run_pullback_telegram(token, chat_id, supabase_url, supabase_key, anthropic_key)
 
 if __name__ == "__main__":
     try:

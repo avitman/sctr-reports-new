@@ -77,17 +77,21 @@ async function init() {
 
 // ── Config ─────────────────────────────────────────────────
 async function fetchConfig() {
-  // 1. Try Netlify function (production)
-  try {
-    const r = await fetch('/api/config', { signal: AbortSignal.timeout(3000) });
-    if (r.ok) {
-      const cfg = await r.json();
-      if (cfg.supabaseUrl && cfg.supabaseKey) return cfg;
-    }
-  } catch {}
+  // 1. Try the serverless config endpoint (production). Retry with a generous
+  //    timeout so a cold start doesn't push us onto the placeholder fallback.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const r = await fetch('/api/config', { signal: AbortSignal.timeout(10000), cache: 'no-store' });
+      if (r.ok) {
+        const cfg = await r.json();
+        if (isValidConfig(cfg)) return cfg;
+      }
+    } catch {}
+    await new Promise(res => setTimeout(res, 1000 * (attempt + 1)));
+  }
 
   // 2. Try window global (e.g. injected via a local script tag)
-  if (window.SCTR_CONFIG?.supabaseUrl) return window.SCTR_CONFIG;
+  if (isValidConfig(window.SCTR_CONFIG)) return window.SCTR_CONFIG;
 
   // 3. Try localStorage (saved from the config prompt)
   const saved = getSavedConfig();
@@ -102,8 +106,13 @@ function getSavedConfig() {
     const s = localStorage.getItem('sctr_cfg');
     if (!s) return null;
     const c = JSON.parse(s);
-    return (c.supabaseUrl && c.supabaseKey) ? c : null;
+    return isValidConfig(c) ? c : null;
   } catch { return null; }
+}
+
+function isValidConfig(c) {
+  return !!(c && /^https?:\/\//.test(c.supabaseUrl || '') && c.supabaseKey &&
+            !String(c.supabaseKey).startsWith('YOUR_'));
 }
 
 function waitForConfigPrompt() {
